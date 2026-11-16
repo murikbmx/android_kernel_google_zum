@@ -107,13 +107,13 @@ module_param_named(bundled, ksu_bundled, bool, 0);
 
 int __init kernelsu_init(void)
 {
+	int ret;
+
 #ifdef KSU_MANAGER_PACKAGE
 	pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_MANAGER_PACKAGE "\n");
 #else
 	pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) "\n");
 #endif
-
-	int ret;
 
 #ifdef CONFIG_KSU_SUSFS
 	susfs_init();
@@ -154,6 +154,7 @@ int __init kernelsu_init(void)
 		pr_alert("shell is allowed at init!");
 	}
 
+	pr_info("initializing symbol resolver\n");
 	ksu_init_symbol_resolver();
 	ret = ksu_samsung_kdp_init();
 	if (ret)
@@ -166,9 +167,18 @@ int __init kernelsu_init(void)
 		return -ENOSYS;
 	}
 
+	ret = ksu_selinux_inode_init();
+	if (ret) {
+		ksu_put_cred(ksu_cred);
+		ksu_cred = NULL;
+		ksu_samsung_kdp_exit();
+		return ret;
+	}
+
 	ret = ksu_samsung_defex_init();
 	if (ret) {
 		ksu_put_cred(ksu_cred);
+		ksu_cred = NULL;
 		ksu_samsung_kdp_exit();
 		return ret;
 	}
