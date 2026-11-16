@@ -7,8 +7,8 @@ NM_REAL_PATH := $(realpath $(src))
 endif
 
 # Vendored into the kernel tree, so the git detection can't see NoMount's own
-# history. Pinned to maxsteeel/nomount v2.2.0 (bf1847f9).
-NOMOUNT_COMMITS := 605
+# history. Pinned to maxsteeel/nomount v2.3.0 (7914458).
+NOMOUNT_COMMITS := 720
 
 ifneq ($(NOMOUNT_COMMITS),)
 ccflags-y += -DNOMOUNT_COMMIT_COUNT=\"$(NOMOUNT_COMMITS)\"
