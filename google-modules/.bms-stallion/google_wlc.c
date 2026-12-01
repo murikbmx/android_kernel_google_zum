@@ -1943,7 +1943,7 @@ static void google_wlc_notifier_check_dc(struct google_wlc_data *charger)
 
 	mutex_lock(&charger->status_lock);
 	dc_in = google_wlc_has_dc_in(charger);
-	if (dc_in < 0) {
+	if (dc_in < 0 || (charger->online_disable && dc_in == 1)) {
 		dev_info(&charger->client->dev, "reschedule notifier(%d)\n",
 			 dc_in);
 		schedule_delayed_work(&charger->psy_notifier_work,
@@ -2143,7 +2143,7 @@ static void google_wlc_notifier_work(struct work_struct *work)
 	struct google_wlc_data *charger = container_of(
 		work, struct google_wlc_data, psy_notifier_work.work);
 
-	if (charger->online_disable) {
+	if (charger->online_disable_override) {
 		dev_info(&charger->client->dev, "online disabled: ignore notifier\n");
 		goto out;
 	}
@@ -2367,13 +2367,9 @@ static void google_wlc_usecase_cb(void *d, enum gsu_usecases from_uc,
 		gvotable_cast_int_vote(charger->chg_mode_votable, WLCFW_VOTER,
 				       _bms_usecase_meta_async_set(GBMS_CHGR_MODE_WLC_FWUPDATE, 1),
 				       false);
-		charger->online_disable = false;
 		__pm_relax(charger->fwupdate_ws);
 		break;
 	case GSU_MODE_STANDBY:
-		/* wait for internal boost disabled */
-		if (from_uc == GSU_MODE_WLC_FWUPDATE)
-			msleep(200);
 		if (!is_fwtag_allow_update(charger))
 			break;
 		if (charger->fw_data.update_check_pending)
@@ -2382,6 +2378,12 @@ static void google_wlc_usecase_cb(void *d, enum gsu_usecases from_uc,
 		break;
 	default:
 		break;
+	}
+
+	/* wait for internal boost disabled */
+	if (from_uc == GSU_MODE_WLC_FWUPDATE) {
+		msleep(200);
+		charger->online_disable = false;
 	}
 
 	if (!usb_connected && charger->usb_connected) {
@@ -4003,6 +4005,26 @@ static int google_wlc_qi22_gpio_active_store(void *data, u64 val)
 
 DEFINE_SIMPLE_ATTRIBUTE(debug_qi22_gpio_active_fops, google_wlc_qi22_gpio_active_show,
 			google_wlc_qi22_gpio_active_store, "%lld\n");
+
+static int google_wlc_online_disable_show(void *data, u64 *val)
+{
+	struct google_wlc_data *charger = data;
+	*val = charger->online_disable;
+	return 0;
+}
+
+static int google_wlc_online_disable_store(void *data, u64 val)
+{
+	struct google_wlc_data *charger = data;
+
+	charger->online_disable = val;
+	charger->online_disable_override = val > 0;
+
+	return 0;
+}
+
+DEFINE_SIMPLE_ATTRIBUTE(online_disable_fops, google_wlc_online_disable_show,
+			google_wlc_online_disable_store, "%lld\n");
 
 static int google_wlc_auth_disable_store(void *data, u64 val)
 {
@@ -7678,7 +7700,8 @@ static int google_wlc_probe(struct i2c_client *client,
 	debugfs_create_file("inhibit", 0444, charger->debug_entry, charger, &debug_inhibit_fops);
 	debugfs_create_file("qi22_en_gpio_active", 0444, charger->debug_entry, charger,
 			    &debug_qi22_gpio_active_fops);
-	debugfs_create_u32("online_disable", 0644, charger->debug_entry, &charger->online_disable);
+	debugfs_create_file("online_disable", 0644, charger->debug_entry, charger,
+			    &online_disable_fops);
 	debugfs_create_u32("icl_ramp_disable", 0644, charger->debug_entry,
 			   &charger->icl_ramp_disable);
 	debugfs_create_u32("enable_i2c_debug", 0644, charger->debug_entry,

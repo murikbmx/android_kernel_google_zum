@@ -811,6 +811,7 @@ struct google_wlc_data {
 	bool					force_bpp;
 	bool					manual_force_bpp;
 	int					online_disable;
+	bool					online_disable_override;
 	bool					fwupdate_mode;
 	u32					addr_fw;
 	u16					addr;
