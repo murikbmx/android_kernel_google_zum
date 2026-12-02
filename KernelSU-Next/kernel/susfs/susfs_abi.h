@@ -42,7 +42,6 @@
 #define CMD_SUSFS_SUS_SU                        0x60000 /* deprecated */
 #define CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING       0x60010
 #define CMD_SUSFS_ADD_SUS_MAP                   0x60020
-#define CMD_SUSFS_SET_PRIORITY_UID_FILTER       0x60030
 
 /* 126 is a USERSPACE-side sentinel the kernel never produces: the ksu_susfs C tool pre-seeds payload.err with it and
  * prints "SUSFS operation not supported, please enable it in kernel" when the field is STILL 126 after the syscall,
@@ -60,7 +59,6 @@
 #define SUSFS_ENABLED_FEATURES_SIZE             8192
 #define SUSFS_MAX_VERSION_BUFSIZE               16
 #define SUSFS_MAX_VARIANT_BUFSIZE               16
-#define SUSFS_APP_STR_BUF_SIZE                  65535
 
 #define SUSFS_VERSION_STR "v2.3.0"
 #define SUSFS_VARIANT_STR "GKI-LKM"
@@ -90,12 +88,6 @@ struct st_susfs_sus_path_uid_filter {
 
 struct st_susfs_sus_map {
 	char target_pathname[SUSFS_MAX_LEN_PATHNAME];
-	int err;
-};
-
-/* getpriority uid filter */
-struct st_susfs_priority_uid_filter {
-	char app_strings[SUSFS_APP_STR_BUF_SIZE];
 	int err;
 };
 
@@ -188,6 +180,24 @@ struct st_susfs_variant {
 struct st_susfs_enabled_features {
 	char enabled_features[SUSFS_ENABLED_FEATURES_SIZE];
 	int err;
+};
+
+/* Feature registry for the reboot(2) supercall (ABI-visible numbering).  A
+ * layer arms its feature only after its init returned 0, so a non-fatal layer
+ * that failed is neither advertised by SHOW_ENABLED_FEATURES nor allowed to
+ * have its commands hijacked. */
+enum susfs_feature {
+	SUSFS_FEAT_SUS_PATH = 0,
+	SUSFS_FEAT_SUS_MOUNT,
+	SUSFS_FEAT_SUS_KSTAT,
+	SUSFS_FEAT_SPOOF_UNAME,
+	SUSFS_FEAT_ENABLE_LOG,
+	SUSFS_FEAT_HIDE_SYMS,
+	SUSFS_FEAT_SPOOF_CMDLINE,
+	SUSFS_FEAT_OPEN_REDIRECT,
+	SUSFS_FEAT_SUS_MAP,
+	SUSFS_FEAT_AVC_SPOOF,	/* commands only: no upstream CONFIG_* line for it */
+	SUSFS_FEAT_COUNT,
 };
 
 #endif

@@ -195,7 +195,7 @@ endif
 # version of the upstream dev base of the imported snapshot (rev-list
 # --count of its merge-base with dev, describe)
 ifndef KSU_GIT_VERSION_VALID
-KSU_GIT_VERSION := 3553
+KSU_GIT_VERSION := 3756
 KSU_GIT_TAG := v3.4.2
 KSU_GIT_VERSION_VALID := 1
 endif
