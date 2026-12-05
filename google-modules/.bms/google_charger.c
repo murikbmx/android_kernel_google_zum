@@ -663,8 +663,19 @@ static int chg_update_capability(struct power_supply *tcpm_psy, unsigned int nr_
 		nr_pdo = PDO_FIXED_5V;
 
 	port = chg_get_tcpm_port(tcpm_psy);
+	/*
+	 * chg_get_tcpm_port() only hands out the port while a PD/Type-C source
+	 * is attached. tcpm_psy is always the tcpm source supply (see
+	 * get_tcpm_psy()), whose drvdata is the port: use it so that the sink
+	 * capabilities are also updated with nothing attached and the next
+	 * attach negotiates with them from the start.
+	 */
+	if (!port)
+		port = power_supply_get_drvdata(tcpm_psy);
 	if (port)
 		ret = tcpm_update_sink_capabilities(port, pdo, nr_pdo, OP_SNK_MW);
+	if (ret < 0)
+		pr_info("MSC_CHG update sink caps nr_pdo=%u failed (%d)\n", nr_pdo, ret);
 
 	return ret;
 }
@@ -3053,8 +3064,9 @@ update_charger:
 	/* slow charging: renegotiate if the source still runs above 5V */
 	if (READ_ONCE(chg_usb_5v_only) && !chg_usb_5v_renegotiated &&
 	    usb_pd_is_high_volt(&ad)) {
-		pr_info("MSC_CHG usb_5v_only: renegotiate 5V\n");
-		chg_update_capability(chg_drv->tcpm_psy, PDO_FIXED_5V, 0);
+		int ret = chg_update_capability(chg_drv->tcpm_psy, PDO_FIXED_5V, 0);
+
+		pr_info("MSC_CHG usb_5v_only: renegotiate 5V (%d)\n", ret);
 		chg_usb_5v_renegotiated = true;
 	}
 
@@ -6176,8 +6188,12 @@ static void google_charger_init_work(struct work_struct *work)
 		}
 	}
 
-	if (!ret_tcpm && !chg_drv->tcpm_psy)
+	if (!ret_tcpm && !chg_drv->tcpm_psy) {
 		chg_drv->tcpm_psy = tcpm_psy;
+		/* usb_5v_only set before the tcpm supply showed up */
+		if (tcpm_psy && READ_ONCE(chg_usb_5v_only))
+			chg_update_capability(tcpm_psy, PDO_FIXED_5V, 0);
+	}
 
 	if (ret_usb == -EAGAIN || ret_wlc == -EAGAIN || ret_ext == -EAGAIN || ret_tcpm == -EAGAIN)
 		goto retry_init_work;
