@@ -29,6 +29,7 @@
 #include <linux/time.h>
 #include <linux/usb/pd.h>
 #include <linux/usb/tcpm.h>
+#include <linux/usb/max77759_export.h>
 #include <linux/alarmtimer.h>
 #include "gbms_power_supply.h"
 #include "google_bms.h"
@@ -640,9 +641,12 @@ static inline void chg_init_state(struct chg_drv *chg_drv)
  * source, whatever the rest of the driver asks for. See usb_5v_only.
  */
 #define PD_SNK_SLOW_MA			2000
-#define USB_ICL_SLOW_UA			2000000
+#define USB_ICL_SLOW_UA			1500000 /* default, see usb_5v_only_icl */
+#define USB_ICL_SLOW_MIN_UA		500000
+#define USB_ICL_SLOW_MAX_UA		3000000
 #define SLOW_CHG_VOTER			"SLOW_CHG_VOTER"
 static bool chg_usb_5v_only;
+static int chg_usb_5v_icl_ua = USB_ICL_SLOW_UA;
 /* one renegotiation per connection from chg_work, reset on disconnect */
 static bool chg_usb_5v_renegotiated;
 
@@ -3292,6 +3296,12 @@ static ssize_t usb_5v_only_store(struct device *dev, struct device_attribute *at
 	WRITE_ONCE(chg_usb_5v_only, enable);
 	pr_info("MSC_CHG usb_5v_only=%d\n", enable);
 
+	/*
+	 * tcpm_update_sink_capabilities() is a stub (see google_bms.h): limit
+	 * what the source offers instead. Takes effect on the next attach.
+	 */
+	tcpm_set_partner_src_caps_5v_only(enable);
+
 	/* no PPS direct charging (it would advertise APDOs again) */
 	el = gvotable_election_get_handle(VOTABLE_DC_CHG_AVAIL);
 	if (el)
@@ -3302,7 +3312,8 @@ static ssize_t usb_5v_only_store(struct device *dev, struct device_attribute *at
 	/* input current limit, also for non-PD (Type-C 3A, BC1.2) sources */
 	el = gvotable_election_get_handle("USB_ICL");
 	if (el)
-		gvotable_cast_int_vote(el, SLOW_CHG_VOTER, USB_ICL_SLOW_UA, enable);
+		gvotable_cast_int_vote(el, SLOW_CHG_VOTER, READ_ONCE(chg_usb_5v_icl_ua),
+				       enable);
 	else
 		pr_warn("MSC_CHG usb_5v_only: no USB_ICL election\n");
 
@@ -3323,6 +3334,40 @@ static ssize_t usb_5v_only_store(struct device *dev, struct device_attribute *at
 }
 
 static DEVICE_ATTR_RW(usb_5v_only);
+
+/* input current limit in mA used while usb_5v_only is set */
+static ssize_t usb_5v_only_icl_show(struct device *dev, struct device_attribute *attr,
+				    char *buf)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chg_usb_5v_icl_ua) / 1000);
+}
+
+static ssize_t usb_5v_only_icl_store(struct device *dev, struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct gvotable_election *el;
+	int ma, ret;
+
+	ret = kstrtoint(buf, 0, &ma);
+	if (ret < 0)
+		return ret;
+	if (ma * 1000 < USB_ICL_SLOW_MIN_UA || ma * 1000 > USB_ICL_SLOW_MAX_UA)
+		return -EINVAL;
+
+	WRITE_ONCE(chg_usb_5v_icl_ua, ma * 1000);
+	pr_info("MSC_CHG usb_5v_only_icl=%dmA\n", ma);
+
+	if (!READ_ONCE(chg_usb_5v_only))
+		return count;
+
+	el = gvotable_election_get_handle("USB_ICL");
+	if (el)
+		gvotable_cast_int_vote(el, SLOW_CHG_VOTER, ma * 1000, true);
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(usb_5v_only_icl);
 
 static ssize_t
 show_charge_start_level(struct device *dev,
@@ -4525,6 +4570,12 @@ static int chg_init_fs(struct chg_drv *chg_drv)
 	ret = device_create_file(chg_drv->device, &dev_attr_usb_5v_only);
 	if (ret != 0) {
 		pr_err("Failed to create usb_5v_only files, ret=%d\n", ret);
+		return ret;
+	}
+
+	ret = device_create_file(chg_drv->device, &dev_attr_usb_5v_only_icl);
+	if (ret != 0) {
+		pr_err("Failed to create usb_5v_only_icl files, ret=%d\n", ret);
 		return ret;
 	}
 

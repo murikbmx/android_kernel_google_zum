@@ -2840,6 +2840,15 @@ static int max77759_usb_set_role(struct usb_role_switch *sw, enum usb_role role)
 	return 0;
 }
 
+/* Slow charging (google_charger usb_5v_only): only let tcpm see vSafe5V */
+static bool partner_src_caps_5v_only;
+
+void tcpm_set_partner_src_caps_5v_only(bool enable)
+{
+	WRITE_ONCE(partner_src_caps_5v_only, enable);
+}
+EXPORT_SYMBOL_GPL(tcpm_set_partner_src_caps_5v_only);
+
 static void max77759_store_partner_src_caps(void *unused,
 					    unsigned int *nr_source_caps,
 					    u32 (*source_caps)[])
@@ -2853,6 +2862,14 @@ static void max77759_store_partner_src_caps(void *unused,
 
 	for (i = 0; i < nr_partner_src_caps; i++)
 		partner_src_caps[i] = (*source_caps)[i];
+
+	/*
+	 * Hide everything but the vSafe5V fixed PDO, which always comes
+	 * first, so that tcpm can only request 5V (no 9V+, no PPS).
+	 */
+	if (READ_ONCE(partner_src_caps_5v_only) && *nr_source_caps > 1 &&
+	    pdo_type((*source_caps)[0]) == PDO_TYPE_FIXED)
+		*nr_source_caps = 1;
 
 	spin_unlock(&g_caps_lock);
 }
