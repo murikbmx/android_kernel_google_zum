@@ -2840,12 +2840,39 @@ static int max77759_usb_set_role(struct usb_role_switch *sw, enum usb_role role)
 	return 0;
 }
 
-/* Slow charging (google_charger usb_5v_only): only let tcpm see vSafe5V */
-static bool partner_src_caps_5v_only;
+/*
+ * Slow charging (google_charger usb_5v_only): only let tcpm see vSafe5V.
+ * Starts out on: tcpm negotiates with a source attached at boot long before
+ * userspace can restore the setting, and going down from 9V to 5V would cost
+ * a hard reset (VBUS drop) while slow charging is selected. Fast charging
+ * gets the full caps once the setting is written (init, early in boot).
+ */
+static bool partner_src_caps_5v_only = true;
+/* the source caps tcpm negotiated with were trimmed to vSafe5V */
+static bool partner_src_caps_trimmed;
+static struct tcpm_port *partner_src_caps_port;
 
 void tcpm_set_partner_src_caps_5v_only(bool enable)
 {
+	struct tcpm_port *port;
+	bool reset;
+
+	spin_lock(&g_caps_lock);
 	WRITE_ONCE(partner_src_caps_5v_only, enable);
+	/*
+	 * nr_partner_src_caps is only non-zero while attached to a PD source
+	 * (cleared on detach). If that source offers more than vSafe5V and the
+	 * caps tcpm negotiated with don't match the new setting, the source has
+	 * to send its caps again: a sink can't ask for that, a hard reset makes
+	 * it (tcpm resets, then soft or hard resets the source when no caps come).
+	 */
+	reset = nr_partner_src_caps > 1 && partner_src_caps_trimmed != enable;
+	port = partner_src_caps_port;
+	spin_unlock(&g_caps_lock);
+
+	pr_info("%s: %d%s\n", __func__, enable, reset && port ? ", renegotiating" : "");
+	if (reset && port)
+		tcpm_pd_hard_reset(port);
 }
 EXPORT_SYMBOL_GPL(tcpm_set_partner_src_caps_5v_only);
 
@@ -2867,9 +2894,12 @@ static void max77759_store_partner_src_caps(void *unused,
 	 * Hide everything but the vSafe5V fixed PDO, which always comes
 	 * first, so that tcpm can only request 5V (no 9V+, no PPS).
 	 */
+	partner_src_caps_trimmed = false;
 	if (READ_ONCE(partner_src_caps_5v_only) && *nr_source_caps > 1 &&
-	    pdo_type((*source_caps)[0]) == PDO_TYPE_FIXED)
+	    pdo_type((*source_caps)[0]) == PDO_TYPE_FIXED) {
 		*nr_source_caps = 1;
+		partner_src_caps_trimmed = true;
+	}
 
 	spin_unlock(&g_caps_lock);
 }
@@ -3905,6 +3935,9 @@ static int max77759_probe(struct i2c_client *client,
 		goto unreg_aicl_el;
 	}
 	chip->port = google_tcpci_shim_get_tcpm_port(chip->tcpci);
+	spin_lock(&g_caps_lock);
+	partner_src_caps_port = chip->port;
+	spin_unlock(&g_caps_lock);
 
 	max77759_enable_voltage_alarm(chip, true, true);
 
@@ -3970,6 +4003,9 @@ remove_files:
 	for (i = 0; max77759_device_attrs[i]; i++)
 		device_remove_file(&client->dev, max77759_device_attrs[i]);
 unreg_port:
+	spin_lock(&g_caps_lock);
+	partner_src_caps_port = NULL;
+	spin_unlock(&g_caps_lock);
 	google_tcpci_shim_unregister_port(chip->tcpci);
 unreg_aicl_el:
 	gvotable_destroy_election(chip->aicl_active_el);
@@ -4009,6 +4045,9 @@ static void max77759_remove(struct i2c_client *client)
 	wakeup_source_unregister(chip->cc_toggle_ws);
 	for (i = 0; max77759_device_attrs[i]; i++)
 		device_remove_file(&client->dev, max77759_device_attrs[i]);
+	spin_lock(&g_caps_lock);
+	partner_src_caps_port = NULL;
+	spin_unlock(&g_caps_lock);
 	if (!IS_ERR_OR_NULL(chip->tcpci))
 		google_tcpci_shim_unregister_port(chip->tcpci);
 	if (!IS_ERR_OR_NULL(chip->dp_regulator))

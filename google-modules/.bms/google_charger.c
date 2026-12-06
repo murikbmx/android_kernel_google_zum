@@ -646,9 +646,39 @@ static inline void chg_init_state(struct chg_drv *chg_drv)
 #define USB_ICL_SLOW_MAX_UA		3000000
 #define SLOW_CHG_VOTER			"SLOW_CHG_VOTER"
 static bool chg_usb_5v_only;
+/* usb_5v_only was written: tcpci starts out 5V-only until it is */
+static bool chg_usb_5v_only_written;
 static int chg_usb_5v_icl_ua = USB_ICL_SLOW_UA;
-/* one renegotiation per connection from chg_work, reset on disconnect */
-static bool chg_usb_5v_renegotiated;
+/* an election wasn't there when usb_5v_only was set: chg_work retries */
+static bool chg_usb_5v_votes_pending;
+
+/*
+ * Cast (or withdraw) the slow charging votes: no PPS direct charging (it would
+ * advertise APDOs again) and the input current limit, also for non-PD (Type-C
+ * 3A, BC1.2) sources. init sets usb_5v_only early in boot, maybe before the
+ * elections exist: remember that and retry.
+ */
+static void chg_apply_usb_5v_votes(void)
+{
+	const bool enable = READ_ONCE(chg_usb_5v_only);
+	struct gvotable_election *dc_el, *icl_el;
+	bool pending;
+
+	dc_el = gvotable_election_get_handle(VOTABLE_DC_CHG_AVAIL);
+	if (dc_el)
+		gvotable_cast_int_vote(dc_el, SLOW_CHG_VOTER, 0, enable);
+
+	icl_el = gvotable_election_get_handle("USB_ICL");
+	if (icl_el)
+		gvotable_cast_int_vote(icl_el, SLOW_CHG_VOTER,
+				       READ_ONCE(chg_usb_5v_icl_ua), enable);
+
+	pending = !dc_el || !icl_el;
+	if (pending != READ_ONCE(chg_usb_5v_votes_pending))
+		pr_info("MSC_CHG usb_5v_only: votes %s (dc %d, icl %d)\n",
+			pending ? "pending" : "cast", !!dc_el, !!icl_el);
+	WRITE_ONCE(chg_usb_5v_votes_pending, pending);
+}
 
 static int chg_update_capability(struct power_supply *tcpm_psy, unsigned int nr_pdo,
 				 u32 pps_cap)
@@ -704,8 +734,6 @@ static inline int chg_reset_state(struct chg_drv *chg_drv)
 
 	if (chg_drv->chg_term.usb_5v == 1)
 		chg_drv->chg_term.usb_5v = 0;
-
-	chg_usb_5v_renegotiated = false;
 
 	/* TODO: handle interaction with PPS code */
 	gvotable_cast_int_vote(chg_drv->msc_interval_votable,
@@ -2792,6 +2820,9 @@ static void chg_work(struct work_struct *work)
 
 	pr_debug("battery charging work item\n");
 
+	if (READ_ONCE(chg_usb_5v_votes_pending))
+		chg_apply_usb_5v_votes();
+
 	if (!chg_drv->batt_present) {
 		/* -EGAIN = NOT ready, <0 don't know yet */
 		rc = GPSY_GET_PROP(bat_psy, POWER_SUPPLY_PROP_PRESENT);
@@ -3065,15 +3096,6 @@ update_charger:
 	if (chg_done)
 		pr_debug("MSC_CHG charge full force 5V: %d\n", force_5v);
 
-	/* slow charging: renegotiate if the source still runs above 5V */
-	if (READ_ONCE(chg_usb_5v_only) && !chg_usb_5v_renegotiated &&
-	    usb_pd_is_high_volt(&ad)) {
-		int ret = chg_update_capability(chg_drv->tcpm_psy, PDO_FIXED_5V, 0);
-
-		pr_info("MSC_CHG usb_5v_only: renegotiate 5V (%d)\n", ret);
-		chg_usb_5v_renegotiated = true;
-	}
-
 	/* tied to the charger: could tie to battery @ 100% instead */
 	if (!chg_drv->chg_term.usb_5v && chg_done && usb_pd_is_high_volt(&ad) && force_5v) {
 		pr_info("MSC_CHG switch to 5V on full\n");
@@ -3282,7 +3304,6 @@ static ssize_t usb_5v_only_store(struct device *dev, struct device_attribute *at
 				 const char *buf, size_t count)
 {
 	struct chg_drv *chg_drv = dev_get_drvdata(dev);
-	struct gvotable_election *el;
 	bool enable;
 	int ret;
 
@@ -3290,32 +3311,23 @@ static ssize_t usb_5v_only_store(struct device *dev, struct device_attribute *at
 	if (ret < 0)
 		return ret;
 
-	if (enable == READ_ONCE(chg_usb_5v_only))
+	if (READ_ONCE(chg_usb_5v_only_written) &&
+	    enable == READ_ONCE(chg_usb_5v_only))
 		return count;
 
+	WRITE_ONCE(chg_usb_5v_only_written, true);
 	WRITE_ONCE(chg_usb_5v_only, enable);
 	pr_info("MSC_CHG usb_5v_only=%d\n", enable);
 
 	/*
 	 * tcpm_update_sink_capabilities() is a stub (see google_bms.h): limit
-	 * what the source offers instead. Takes effect on the next attach.
+	 * what the source offers instead. While attached to a source offering
+	 * more than 5V this renegotiates (PD hard reset), else it takes effect
+	 * on the next attach.
 	 */
 	tcpm_set_partner_src_caps_5v_only(enable);
 
-	/* no PPS direct charging (it would advertise APDOs again) */
-	el = gvotable_election_get_handle(VOTABLE_DC_CHG_AVAIL);
-	if (el)
-		gvotable_cast_int_vote(el, SLOW_CHG_VOTER, 0, enable);
-	else
-		pr_warn("MSC_CHG usb_5v_only: no %s election\n", VOTABLE_DC_CHG_AVAIL);
-
-	/* input current limit, also for non-PD (Type-C 3A, BC1.2) sources */
-	el = gvotable_election_get_handle("USB_ICL");
-	if (el)
-		gvotable_cast_int_vote(el, SLOW_CHG_VOTER, READ_ONCE(chg_usb_5v_icl_ua),
-				       enable);
-	else
-		pr_warn("MSC_CHG usb_5v_only: no USB_ICL election\n");
+	chg_apply_usb_5v_votes();
 
 	if (enable) {
 		chg_update_capability(chg_drv->tcpm_psy, PDO_FIXED_5V, 0);
@@ -3345,7 +3357,6 @@ static ssize_t usb_5v_only_icl_show(struct device *dev, struct device_attribute 
 static ssize_t usb_5v_only_icl_store(struct device *dev, struct device_attribute *attr,
 				     const char *buf, size_t count)
 {
-	struct gvotable_election *el;
 	int ma, ret;
 
 	ret = kstrtoint(buf, 0, &ma);
@@ -3357,12 +3368,8 @@ static ssize_t usb_5v_only_icl_store(struct device *dev, struct device_attribute
 	WRITE_ONCE(chg_usb_5v_icl_ua, ma * 1000);
 	pr_info("MSC_CHG usb_5v_only_icl=%dmA\n", ma);
 
-	if (!READ_ONCE(chg_usb_5v_only))
-		return count;
-
-	el = gvotable_election_get_handle("USB_ICL");
-	if (el)
-		gvotable_cast_int_vote(el, SLOW_CHG_VOTER, ma * 1000, true);
+	if (READ_ONCE(chg_usb_5v_only))
+		chg_apply_usb_5v_votes();
 
 	return count;
 }
