@@ -232,9 +232,11 @@ int escape_with_root_profile(void)
     }
 
 #ifndef CONFIG_KSU_SUSFS
+    rcu_read_lock();
     for_each_thread (p, t) {
-        ksu_set_task_tracepoint_flag(t);
+        ksu_mark_task(t, true);
     }
+    rcu_read_unlock();
 #endif
 
     setup_mount_ns(profile->namespaces);

@@ -56,6 +56,7 @@ endif
 kernelsu-objs += policy/allowlist.o
 kernelsu-objs += policy/app_profile.o
 kernelsu-objs += policy/feature.o
+kernelsu-objs += policy/uid_policy.o
 
 kernelsu-objs += runtime/boot_event.o
 kernelsu-objs += runtime/ksud_integration.o
@@ -195,7 +196,7 @@ endif
 # version of the upstream dev base of the imported snapshot (rev-list
 # --count of its merge-base with dev, describe)
 ifndef KSU_GIT_VERSION_VALID
-KSU_GIT_VERSION := 3756
+KSU_GIT_VERSION := 3766
 KSU_GIT_TAG := v3.4.2
 KSU_GIT_VERSION_VALID := 1
 endif
