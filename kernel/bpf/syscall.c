@@ -11,6 +11,7 @@
 #include <linux/btf.h>
 #include <linux/syscalls.h>
 #include <linux/slab.h>
+#include <linux/sizes.h>
 #include <linux/sched/signal.h>
 #include <linux/vmalloc.h>
 #include <linux/mmzone.h>
@@ -1707,6 +1708,51 @@ static void *___bpf_copy_key(bpfptr_t ukey, u64 key_size)
 	return NULL;
 }
 
+/*
+ * Most map keys and values are small enough to fit on the stack. Use the
+ * caller's buffer for those to avoid a dynamic memory allocation, and fall
+ * back to the regular helpers otherwise. Free with bpf_free_onstack().
+ */
+static void *bpf_copy_key_onstack(void __user *ukey, u32 key_size,
+				  void *buf, size_t buf_size)
+{
+	if (!key_size || key_size > buf_size)
+		return __bpf_copy_key(ukey, key_size);
+
+	if (copy_from_user(buf, ukey, key_size))
+		return ERR_PTR(-EFAULT);
+
+	return buf;
+}
+
+static void *bpf_copy_bpfptr_onstack(bpfptr_t uptr, u32 size, bool is_key,
+				     void *buf, size_t buf_size)
+{
+	if (!size || size > buf_size)
+		return is_key ? ___bpf_copy_key(uptr, size) :
+				kvmemdup_bpfptr(uptr, size);
+
+	if (copy_from_bpfptr(buf, uptr, size))
+		return ERR_PTR(-EFAULT);
+
+	return buf;
+}
+
+static void *bpf_alloc_onstack(u32 size, gfp_t flags, void *buf,
+			       size_t buf_size)
+{
+	if (size <= buf_size)
+		return buf;
+
+	return kvmalloc(size, flags);
+}
+
+static inline void bpf_free_onstack(void *ptr, void *buf)
+{
+	if (ptr != buf)
+		kvfree(ptr);
+}
+
 /* last field in 'union bpf_attr' used by this command */
 #define BPF_MAP_LOOKUP_ELEM_LAST_FIELD flags
 
@@ -1714,6 +1760,8 @@ static int map_lookup_elem(union bpf_attr *attr)
 {
 	void __user *ukey = u64_to_user_ptr(attr->key);
 	void __user *uvalue = u64_to_user_ptr(attr->value);
+	u8 key_onstack[SZ_16] __aligned(sizeof(long));
+	u8 value_onstack[SZ_64] __aligned(sizeof(long));
 	struct bpf_map *map;
 	void *key, *value;
 	u32 value_size;
@@ -1736,14 +1784,16 @@ static int map_lookup_elem(union bpf_attr *attr)
 	    !btf_record_has_field(map->record, BPF_SPIN_LOCK))
 		return -EINVAL;
 
-	key = __bpf_copy_key(ukey, map->key_size);
+	key = bpf_copy_key_onstack(ukey, map->key_size, key_onstack,
+				   sizeof(key_onstack));
 	if (IS_ERR(key))
 		return PTR_ERR(key);
 
 	value_size = bpf_map_value_size(map);
 
 	err = -ENOMEM;
-	value = kvmalloc(value_size, GFP_USER | __GFP_NOWARN);
+	value = bpf_alloc_onstack(value_size, GFP_USER | __GFP_NOWARN,
+				  value_onstack, sizeof(value_onstack));
 	if (!value)
 		goto free_key;
 
@@ -1766,9 +1816,9 @@ static int map_lookup_elem(union bpf_attr *attr)
 	err = 0;
 
 free_value:
-	kvfree(value);
+	bpf_free_onstack(value, value_onstack);
 free_key:
-	kvfree(key);
+	bpf_free_onstack(key, key_onstack);
 	return err;
 }
 
@@ -1779,6 +1829,8 @@ static int map_update_elem(union bpf_attr *attr, bpfptr_t uattr)
 {
 	bpfptr_t ukey = make_bpfptr(attr->key, uattr.is_kernel);
 	bpfptr_t uvalue = make_bpfptr(attr->value, uattr.is_kernel);
+	u8 key_onstack[SZ_16] __aligned(sizeof(long));
+	u8 value_onstack[SZ_64] __aligned(sizeof(long));
 	struct bpf_map *map;
 	void *key, *value;
 	u32 value_size;
@@ -1803,14 +1855,16 @@ static int map_update_elem(union bpf_attr *attr, bpfptr_t uattr)
 		goto err_put;
 	}
 
-	key = ___bpf_copy_key(ukey, map->key_size);
+	key = bpf_copy_bpfptr_onstack(ukey, map->key_size, true, key_onstack,
+				      sizeof(key_onstack));
 	if (IS_ERR(key)) {
 		err = PTR_ERR(key);
 		goto err_put;
 	}
 
 	value_size = bpf_map_value_size(map);
-	value = kvmemdup_bpfptr(uvalue, value_size);
+	value = bpf_copy_bpfptr_onstack(uvalue, value_size, false,
+					value_onstack, sizeof(value_onstack));
 	if (IS_ERR(value)) {
 		err = PTR_ERR(value);
 		goto free_key;
@@ -1820,9 +1874,9 @@ static int map_update_elem(union bpf_attr *attr, bpfptr_t uattr)
 	if (!err)
 		maybe_wait_bpf_programs(map);
 
-	kvfree(value);
+	bpf_free_onstack(value, value_onstack);
 free_key:
-	kvfree(key);
+	bpf_free_onstack(key, key_onstack);
 err_put:
 	bpf_map_write_active_dec(map);
 	return err;
@@ -1833,6 +1887,7 @@ err_put:
 static int map_delete_elem(union bpf_attr *attr, bpfptr_t uattr)
 {
 	bpfptr_t ukey = make_bpfptr(attr->key, uattr.is_kernel);
+	u8 key_onstack[SZ_16] __aligned(sizeof(long));
 	struct bpf_map *map;
 	void *key;
 	int err;
@@ -1850,7 +1905,8 @@ static int map_delete_elem(union bpf_attr *attr, bpfptr_t uattr)
 		goto err_put;
 	}
 
-	key = ___bpf_copy_key(ukey, map->key_size);
+	key = bpf_copy_bpfptr_onstack(ukey, map->key_size, true, key_onstack,
+				      sizeof(key_onstack));
 	if (IS_ERR(key)) {
 		err = PTR_ERR(key);
 		goto err_put;
@@ -1874,7 +1930,7 @@ static int map_delete_elem(union bpf_attr *attr, bpfptr_t uattr)
 	if (!err)
 		maybe_wait_bpf_programs(map);
 out:
-	kvfree(key);
+	bpf_free_onstack(key, key_onstack);
 err_put:
 	bpf_map_write_active_dec(map);
 	return err;
@@ -1887,6 +1943,8 @@ static int map_get_next_key(union bpf_attr *attr)
 {
 	void __user *ukey = u64_to_user_ptr(attr->key);
 	void __user *unext_key = u64_to_user_ptr(attr->next_key);
+	u8 key_onstack[SZ_16] __aligned(sizeof(long));
+	u8 next_key_onstack[SZ_16] __aligned(sizeof(long));
 	struct bpf_map *map;
 	void *key, *next_key;
 	int err;
@@ -1902,7 +1960,8 @@ static int map_get_next_key(union bpf_attr *attr)
 		return -EPERM;
 
 	if (ukey) {
-		key = __bpf_copy_key(ukey, map->key_size);
+		key = bpf_copy_key_onstack(ukey, map->key_size, key_onstack,
+					   sizeof(key_onstack));
 		if (IS_ERR(key))
 			return PTR_ERR(key);
 	} else {
@@ -1910,7 +1969,8 @@ static int map_get_next_key(union bpf_attr *attr)
 	}
 
 	err = -ENOMEM;
-	next_key = kvmalloc(map->key_size, GFP_USER);
+	next_key = bpf_alloc_onstack(map->key_size, GFP_USER, next_key_onstack,
+				     sizeof(next_key_onstack));
 	if (!next_key)
 		goto free_key;
 
@@ -1933,9 +1993,9 @@ out:
 	err = 0;
 
 free_next_key:
-	kvfree(next_key);
+	bpf_free_onstack(next_key, next_key_onstack);
 free_key:
-	kvfree(key);
+	bpf_free_onstack(key, key_onstack);
 	return err;
 }
 
@@ -2156,6 +2216,8 @@ static int map_lookup_and_delete_elem(union bpf_attr *attr)
 {
 	void __user *ukey = u64_to_user_ptr(attr->key);
 	void __user *uvalue = u64_to_user_ptr(attr->value);
+	u8 key_onstack[SZ_16] __aligned(sizeof(long));
+	u8 value_onstack[SZ_64] __aligned(sizeof(long));
 	struct bpf_map *map;
 	void *key, *value;
 	u32 value_size;
@@ -2191,7 +2253,8 @@ static int map_lookup_and_delete_elem(union bpf_attr *attr)
 		goto err_put;
 	}
 
-	key = __bpf_copy_key(ukey, map->key_size);
+	key = bpf_copy_key_onstack(ukey, map->key_size, key_onstack,
+				   sizeof(key_onstack));
 	if (IS_ERR(key)) {
 		err = PTR_ERR(key);
 		goto err_put;
@@ -2200,7 +2263,8 @@ static int map_lookup_and_delete_elem(union bpf_attr *attr)
 	value_size = bpf_map_value_size(map);
 
 	err = -ENOMEM;
-	value = kvmalloc(value_size, GFP_USER | __GFP_NOWARN);
+	value = bpf_alloc_onstack(value_size, GFP_USER | __GFP_NOWARN,
+				  value_onstack, sizeof(value_onstack));
 	if (!value)
 		goto free_key;
 
@@ -2233,9 +2297,9 @@ static int map_lookup_and_delete_elem(union bpf_attr *attr)
 	err = 0;
 
 free_value:
-	kvfree(value);
+	bpf_free_onstack(value, value_onstack);
 free_key:
-	kvfree(key);
+	bpf_free_onstack(key, key_onstack);
 err_put:
 	bpf_map_write_active_dec(map);
 	return err;
