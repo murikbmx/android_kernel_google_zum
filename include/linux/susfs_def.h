@@ -71,7 +71,7 @@
 
 #define VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT 0x80000000 /* used for mounts that are unshared by ksu process */
 
-#define TIF_PROC_UMOUNTED 33
+#define TIF_PROC_UMOUNTED 36 /* 33 is TIF_39BIT on arm64 since 6.18 */
 #define TIF_PROC_NO_SU 34
 #define TIF_PROC_UMOUNTED_FOR_ZYGOTE_NEXT 35
 
@@ -83,7 +83,7 @@
 
 #define ND_STATE_LOOKUP_LAST 32
 #define ND_STATE_OPEN_LAST 64
-#define ND_FLAGS_LOOKUP_LAST 0x2000000
+#define ND_FLAGS_LOOKUP_LAST 0x8000 /* BIT(15), spare pathwalk bit; BIT(25) is LOOKUP_NO_MAGICLINKS since 6.18 */
 
 #define STATX_SUS_KSTAT 0x10000000U
 #define STATX_SUS_KSTAT_FUSE 0x20000000U
