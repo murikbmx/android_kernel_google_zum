@@ -356,3 +356,14 @@ int anon_inode_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		       struct iattr *attr);
 void pidfs_get_root(struct path *path);
 void nsfs_get_root(struct path *path);
+
+#ifdef CONFIG_KSU_SUSFS
+/* SUSFS helpers defined in fs/namespace.c and fs/statfs.c, used by fs/susfs.c */
+struct mount;
+struct kstatfs;
+int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);
+u64 susfs_get_non_sus_mnt_id_unique_from_mnt(struct mount *orig_mnt);
+struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt);
+int statfs_by_dentry_wrapper(struct dentry *dentry, struct kstatfs *buf);
+int calculate_f_flags_wrapper(struct vfsmount *mnt);
+#endif // #ifdef CONFIG_KSU_SUSFS

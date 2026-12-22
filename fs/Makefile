@@ -19,6 +19,8 @@ obj-y :=	open.o read_write.o file_table.o super.o \
 		file_attr.o
 
 obj-$(CONFIG_KSU_SUSFS) += susfs.o
+# susfs.c exports its hooks to the VFS through local externs at the call sites
+CFLAGS_susfs.o += -Wno-missing-prototypes
 
 obj-$(CONFIG_BUFFER_HEAD)	+= buffer.o mpage.o
 obj-$(CONFIG_PROC_FS)		+= proc_namespace.o
