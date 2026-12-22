@@ -29,6 +29,7 @@
 #include <linux/time.h>
 #include <linux/usb/pd.h>
 #include <linux/usb/tcpm.h>
+#include <linux/usb/max77759_export.h>
 #include <linux/alarmtimer.h>
 #include "gbms_power_supply.h"
 #include "google_bms.h"
@@ -647,11 +648,56 @@ static inline void chg_init_state(struct chg_drv *chg_drv)
  * called from google_charger direcly on a tcpm_psy.
  * NOTE: Do not call on anything else!
  */
+/*
+ * Slow charging: when set, only the 5V fixed PDO (2A) is advertised to the
+ * source, whatever the rest of the driver asks for. See usb_5v_only.
+ */
+#define PD_SNK_SLOW_MA			2000
+#define USB_ICL_SLOW_UA			1500000 /* default, see usb_5v_only_icl */
+#define USB_ICL_SLOW_MIN_UA		500000
+#define USB_ICL_SLOW_MAX_UA		3000000
+#define SLOW_CHG_VOTER			"SLOW_CHG_VOTER"
+static bool chg_usb_5v_only;
+/* usb_5v_only was written: tcpci starts out 5V-only until it is */
+static bool chg_usb_5v_only_written;
+static int chg_usb_5v_icl_ua = USB_ICL_SLOW_UA;
+/* an election wasn't there when usb_5v_only was set: chg_work retries */
+static bool chg_usb_5v_votes_pending;
+
+/*
+ * Cast (or withdraw) the slow charging votes: no PPS direct charging (it would
+ * advertise APDOs again) and the input current limit, also for non-PD (Type-C
+ * 3A, BC1.2) sources. init sets usb_5v_only early in boot, maybe before the
+ * elections exist: remember that and retry.
+ */
+static void chg_apply_usb_5v_votes(void)
+{
+	const bool enable = READ_ONCE(chg_usb_5v_only);
+	struct gvotable_election *dc_el, *icl_el;
+	bool pending;
+
+	dc_el = gvotable_election_get_handle(VOTABLE_DC_CHG_AVAIL);
+	if (dc_el)
+		gvotable_cast_int_vote(dc_el, SLOW_CHG_VOTER, 0, enable);
+
+	icl_el = gvotable_election_get_handle("USB_ICL");
+	if (icl_el)
+		gvotable_cast_int_vote(icl_el, SLOW_CHG_VOTER,
+				       READ_ONCE(chg_usb_5v_icl_ua), enable);
+
+	pending = !dc_el || !icl_el;
+	if (pending != READ_ONCE(chg_usb_5v_votes_pending))
+		pr_info("MSC_CHG usb_5v_only: votes %s (dc %d, icl %d)\n",
+			pending ? "pending" : "cast", !!dc_el, !!icl_el);
+	WRITE_ONCE(chg_usb_5v_votes_pending, pending);
+}
+
 static int chg_update_capability(struct power_supply *tcpm_psy, unsigned int nr_pdo,
 				 u32 pps_cap)
 {
 	struct tcpm_port *port;
-	const u32 pdo[] = {PDO_FIXED(5000, PD_SNK_MAX_MA, PDO_FIXED_FLAGS),
+	const u32 pdo[] = {PDO_FIXED(5000, READ_ONCE(chg_usb_5v_only) ?
+				     PD_SNK_SLOW_MA : PD_SNK_MAX_MA, PDO_FIXED_FLAGS),
 			   PDO_FIXED(PD_SNK_MAX_MV, PD_SNK_MAX_MA_9V, 0),
 			   pps_cap};
 	int ret = -ENODEV;
@@ -659,9 +705,23 @@ static int chg_update_capability(struct power_supply *tcpm_psy, unsigned int nr_
 	if (!tcpm_psy || !nr_pdo || nr_pdo > PDO_MAX_SUPP)
 		return -EINVAL;
 
+	if (READ_ONCE(chg_usb_5v_only))
+		nr_pdo = PDO_FIXED_5V;
+
 	port = chg_get_tcpm_port(tcpm_psy);
+	/*
+	 * chg_get_tcpm_port() only hands out the port while a PD/Type-C source
+	 * is attached. tcpm_psy is always the tcpm source supply (see
+	 * get_tcpm_psy()), whose drvdata is the port: use it so that the sink
+	 * capabilities are also updated with nothing attached and the next
+	 * attach negotiates with them from the start.
+	 */
+	if (!port)
+		port = power_supply_get_drvdata(tcpm_psy);
 	if (port)
 		ret = tcpm_update_sink_capabilities(port, pdo, nr_pdo, OP_SNK_MW);
+	if (ret < 0)
+		pr_info("MSC_CHG update sink caps nr_pdo=%u failed (%d)\n", nr_pdo, ret);
 
 	return ret;
 }
@@ -2779,6 +2839,9 @@ static void chg_work(struct work_struct *work)
 
 	pr_debug("battery charging work item\n");
 
+	if (READ_ONCE(chg_usb_5v_votes_pending))
+		chg_apply_usb_5v_votes();
+
 	if (!chg_drv->batt_present) {
 		/* -EGAIN = NOT ready, <0 don't know yet */
 		rc = GPSY_GET_PROP(bat_psy, POWER_SUPPLY_PROP_PRESENT);
@@ -3250,6 +3313,87 @@ static ssize_t set_charge_stop_level(struct device *dev,
 
 static DEVICE_ATTR(charge_stop_level, 0660, show_charge_stop_level,
 					    set_charge_stop_level);
+
+static ssize_t usb_5v_only_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chg_usb_5v_only));
+}
+
+static ssize_t usb_5v_only_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct chg_drv *chg_drv = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret < 0)
+		return ret;
+
+	if (READ_ONCE(chg_usb_5v_only_written) &&
+	    enable == READ_ONCE(chg_usb_5v_only))
+		return count;
+
+	WRITE_ONCE(chg_usb_5v_only_written, true);
+	WRITE_ONCE(chg_usb_5v_only, enable);
+	pr_info("MSC_CHG usb_5v_only=%d\n", enable);
+
+	/*
+	 * Besides advertising 5V-only sink capabilities, limit what the source
+	 * offers (tcpci_max77759 trims its caps to vSafe5V). While attached to
+	 * a source offering more than 5V this renegotiates (PD hard reset),
+	 * else it takes effect on the next attach.
+	 */
+	tcpm_set_partner_src_caps_5v_only(enable);
+
+	chg_apply_usb_5v_votes();
+
+	if (enable) {
+		chg_update_capability(chg_drv->tcpm_psy, PDO_FIXED_5V, 0);
+	} else {
+		unsigned int nr_pdo = chg_drv->pps_data.default_pps_pdo ?
+				      PDO_PPS : PDO_FIXED_HIGH_VOLTAGE;
+
+		chg_update_capability(chg_drv->tcpm_psy, nr_pdo,
+				      chg_drv->pps_data.default_pps_pdo);
+	}
+
+	if (chg_drv->bat_psy)
+		power_supply_changed(chg_drv->bat_psy);
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(usb_5v_only);
+
+/* input current limit in mA used while usb_5v_only is set */
+static ssize_t usb_5v_only_icl_show(struct device *dev, struct device_attribute *attr,
+				    char *buf)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chg_usb_5v_icl_ua) / 1000);
+}
+
+static ssize_t usb_5v_only_icl_store(struct device *dev, struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	int ma, ret;
+
+	ret = kstrtoint(buf, 0, &ma);
+	if (ret < 0)
+		return ret;
+	if (ma * 1000 < USB_ICL_SLOW_MIN_UA || ma * 1000 > USB_ICL_SLOW_MAX_UA)
+		return -EINVAL;
+
+	WRITE_ONCE(chg_usb_5v_icl_ua, ma * 1000);
+	pr_info("MSC_CHG usb_5v_only_icl=%dmA\n", ma);
+
+	if (READ_ONCE(chg_usb_5v_only))
+		chg_apply_usb_5v_votes();
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(usb_5v_only_icl);
 
 static ssize_t
 show_charge_start_level(struct device *dev,
@@ -4446,6 +4590,18 @@ static int chg_init_fs(struct chg_drv *chg_drv)
 	ret = device_create_file(chg_drv->device, &dev_attr_charge_stop_level);
 	if (ret != 0) {
 		pr_err("Failed to create charge_stop_level files, ret=%d\n", ret);
+		return ret;
+	}
+
+	ret = device_create_file(chg_drv->device, &dev_attr_usb_5v_only);
+	if (ret != 0) {
+		pr_err("Failed to create usb_5v_only files, ret=%d\n", ret);
+		return ret;
+	}
+
+	ret = device_create_file(chg_drv->device, &dev_attr_usb_5v_only_icl);
+	if (ret != 0) {
+		pr_err("Failed to create usb_5v_only_icl files, ret=%d\n", ret);
 		return ret;
 	}
 
@@ -6109,8 +6265,12 @@ static void google_charger_init_work(struct work_struct *work)
 		}
 	}
 
-	if (!ret_tcpm && !chg_drv->tcpm_psy)
+	if (!ret_tcpm && !chg_drv->tcpm_psy) {
 		chg_drv->tcpm_psy = tcpm_psy;
+		/* usb_5v_only set before the tcpm supply showed up */
+		if (tcpm_psy && READ_ONCE(chg_usb_5v_only))
+			chg_update_capability(tcpm_psy, PDO_FIXED_5V, 0);
+	}
 
 	if (ret_usb == -EAGAIN || ret_wlc == -EAGAIN || ret_ext == -EAGAIN || ret_tcpm == -EAGAIN)
 		goto retry_init_work;
