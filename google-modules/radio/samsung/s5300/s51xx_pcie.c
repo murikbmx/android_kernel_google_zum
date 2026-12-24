@@ -369,11 +369,12 @@ static void s51xx_pcie_event_cb(struct exynos_pcie_notify *noti)
 }
 
 static int s51xx_pcie_doorbell_resource(struct pci_dev *pdev, resource_size_t db_addr,
-					struct resource *res)
+					struct resource *res, resource_size_t *fallback_base)
 {
 	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
 	struct pci_bus_region region = { .start = db_addr };
-	struct resource_entry *window;
+	resource_size_t size = pci_resource_len(pdev, 0);
+	struct resource_entry *window, *fallback = NULL;
 
 	if (!bridge)
 		return -ENODEV;
@@ -406,9 +407,24 @@ static int s51xx_pcie_doorbell_resource(struct pci_dev *pdev, resource_size_t db
 		if (resource_contains(window->res, res) &&
 		    resource_contains(&pdev->resource[0], res))
 			return 0;
+
+		/* Prefer a direct translation in any window over the fallback. */
+		if (pci_resource_start(pdev, 0) == window->res->start &&
+		    region.start - bus_region.start >= size &&
+		    is_power_of_2(size) && IS_ALIGNED(bus_region.start, size))
+			fallback = window;
 	}
 
-	return -ERANGE;
+	/* The vendor driver added the bits masked off by BAR0 to the bridge base. */
+	if (!fallback ||
+	    check_add_overflow(fallback->res->start, db_addr & (size - 1), &res->start) ||
+	    check_add_overflow(res->start, (resource_size_t)SZ_4 - 1, &res->end) ||
+	    !resource_contains(fallback->res, res) ||
+	    !resource_contains(&pdev->resource[0], res))
+		return -ERANGE;
+
+	*fallback_base = fallback->res->start - fallback->offset;
+	return 0;
 }
 
 static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
@@ -420,6 +436,7 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	struct modem_ctl *mc = container_of(driver, struct modem_ctl, pci_driver);
 	struct device *mc_dev = mc->dev;
 	struct resource doorbell;
+	resource_size_t fallback_base = RESOURCE_SIZE_MAX;
 	u32 val, db_addr;
 
 	dev_info(dev, "%s EP driver Probe(%s), chNum: %d\n",
@@ -437,7 +454,7 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
 		dev_err(dev, "Failed to parse the EP DB base address\n");
 		return -EINVAL;
 	}
-	ret = s51xx_pcie_doorbell_resource(pdev, db_addr, &doorbell);
+	ret = s51xx_pcie_doorbell_resource(pdev, db_addr, &doorbell, &fallback_base);
 	if (ret)
 		return dev_err_probe(dev, ret, "Invalid EP doorbell address %#x\n", db_addr);
 
@@ -445,9 +462,15 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	if (ret != PCIBIOS_SUCCESSFUL)
 		return dev_err_probe(dev, -EIO, "Can't read EP BAR0\n");
 	val &= PCI_BASE_ADDRESS_MEM_MASK;
-	if (val > db_addr || doorbell.start < db_addr - val)
-		return dev_err_probe(dev, -ERANGE, "Invalid EP doorbell BAR offset\n");
-	s51xx_pcie->dbaddr_offset = db_addr - val;
+	if (fallback_base != RESOURCE_SIZE_MAX) {
+		if (val != fallback_base)
+			return dev_err_probe(dev, -ERANGE, "Unexpected EP BAR0 address %#x\n", val);
+		s51xx_pcie->dbaddr_offset = doorbell.start - pci_resource_start(pdev, 0);
+	} else {
+		if (val > db_addr || doorbell.start < db_addr - val)
+			return dev_err_probe(dev, -ERANGE, "Invalid EP doorbell BAR offset\n");
+		s51xx_pcie->dbaddr_offset = db_addr - val;
+	}
 	s51xx_pcie->dbaddr_changed_base = val;
 	dev_info(dev, "db_addr : 0x%x , val : 0x%x, offset : 0x%x\n",
 			db_addr, val, (unsigned int)s51xx_pcie->dbaddr_offset);

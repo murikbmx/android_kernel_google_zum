@@ -422,14 +422,6 @@ static int vh_sched_init(void)
 		vh_binder_set_priority_pixel_mod, NULL);
 	require_init_success("register_trace_android_vh_binder_set_priority", ret);
 
-	ret = register_trace_android_vh_binder_wait_for_work(
-		vh_binder_wait_for_work_pixel_mod, NULL);
-	require_init_success("register_trace_android_vh_binder_wait_for_work", ret);
-
-	ret = register_trace_android_vh_binder_looper_exited(
-		vh_binder_looper_exited_pixel_mod, NULL);
-	require_init_success("register_trace_android_vh_binder_looper_exited", ret);
-
 	ret = register_trace_android_vh_binder_before_restore_priority(
 		vh_binder_restore_priority_pixel_mod, NULL);
 	require_init_success("register_trace_android_vh_binder_before_restore_priority", ret);

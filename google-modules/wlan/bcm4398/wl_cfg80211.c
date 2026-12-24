@@ -16865,6 +16865,9 @@ wl_bss_roaming_done(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 			if (!roam_info.links[link_id].bss) {
 				WL_ERR(("null bss for BSSID " MACDBG "\n", MAC2STRDBG((const u8*)(
 					&mld_netinfo->mlinfo.links[link_id].peer_link_addr))));
+				for_each_valid_link(&roam_info, link_id) {
+					CFG80211_PUT_BSS(wiphy, roam_info.links[link_id].bss);
+				}
 				err = BCME_ERROR;
 				goto fail;
 			}
@@ -17153,6 +17156,9 @@ wl_fillup_conn_resp_params(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 			if (!resp_params->links[link_id].bss && (status == WLAN_STATUS_SUCCESS)) {
 				WL_ERR(("null bss for BSSID " MACDBG "\n", MAC2STRDBG((const u8*)(
 					&mld_netinfo->mlinfo.links[link_id].peer_link_addr))));
+				for_each_valid_link(resp_params, link_id) {
+					CFG80211_PUT_BSS(wiphy, resp_params->links[link_id].bss);
+				}
 				return BCME_ERROR;
 			}
 		}
@@ -20397,11 +20403,6 @@ static int wl_construct_reginfo(struct bcm_cfg80211 *cfg, s32 bw_cap_2g,
 		list_capacity = (CHAN_LIST_BUF_LEN - OFFSETOF(wl_uint32_list_t, element)) /
 			sizeof(uint32);
 	} else {
-		if (dtoh16(((wl_chanspec_list_v1_t *)list)->version) != CHAN_INFO_LIST_ALL_V1) {
-			WL_ERR(("Unsupported chan_info_list version\n"));
-			err = BCME_VERSION;
-			goto exit;
-		}
 		list_count = dtoh16(((wl_chanspec_list_v1_t *)list)->count);
 		list_capacity = (CHAN_LIST_BUF_LEN - OFFSETOF(wl_chanspec_list_v1_t, chspecs)) /
 			sizeof(wl_chanspec_attr_v1_t);
@@ -27739,12 +27740,7 @@ wl_notify_start_auth(struct bcm_cfg80211 *cfg,
 	 * does not do that.
 	 */
 #if defined(WL_EXT_AUTH_BKPORT)
-	/* Only advertise an MLD address when it differs from the link BSSID. */
-	if (cfg->mlo.supported && !ETHER_ISNULLADDR(e->addr.octet) &&
-			memcmp(evt_data->bssid.octet, e->addr.octet, ETH_ALEN)) {
-		(void)memcpy_s(&ext_auth_param.mld_addr, ETHER_ADDR_LEN,
-			e->addr.octet, ETHER_ADDR_LEN);
-	}
+	(void)memcpy_s(&ext_auth_param.mld_addr, ETHER_ADDR_LEN, e->addr.octet, ETHER_ADDR_LEN);
 	(void)memcpy_s(&ext_auth_param.bssid,
 			ETHER_ADDR_LEN, evt_data->bssid.octet, ETHER_ADDR_LEN);
 #else

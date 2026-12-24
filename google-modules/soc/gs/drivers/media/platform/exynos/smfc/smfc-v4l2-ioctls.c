@@ -293,7 +293,7 @@ static int smfc_s_ctrl(struct v4l2_ctrl *ctrl)
 			return -EINVAL;
 		}
 		if (ctx->enable_hwfc != ctrl->val &&
-		    vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)))
+		    v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)->queued_count)
 			return -EBUSY;
 		ctx->enable_hwfc = (unsigned char)ctrl->val;
 		break;

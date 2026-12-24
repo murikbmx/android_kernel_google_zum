@@ -1328,11 +1328,9 @@ static int dhdpcie_suspend_dev(struct pci_dev *dev)
 			__FUNCTION__, ret));
 	}
 
-	/* Keep a valid saved state for the PCI core on 6.18 and later. */
-#if defined(DHD_PCIE_RESUME_DELAY_WAR) && \
-	(LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0))
+#ifdef DHD_PCIE_RESUME_DELAY_WAR
 	dev->state_saved = FALSE;
-#endif /* DHD_PCIE_RESUME_DELAY_WAR && LINUX_VERSION_CODE < 6.18 */
+#endif /* DHD_PCIE_RESUME_DELAY_WAR */
 
 	dhdpcie_suspend_dump_cfgregs(bus, "AFTER_EP_SUSPEND");
 	dhdpcie_suspend_dump_rc_cfgregs(bus, "AFTER_EP_SUSPEND");
@@ -1427,10 +1425,9 @@ static int dhdpcie_resume_dev(struct pci_dev *dev)
 		goto out;
 	}
 
-#if defined(DHD_PCIE_RESUME_DELAY_WAR) && \
-	(LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0))
+#ifdef DHD_PCIE_RESUME_DELAY_WAR
 	dev->state_saved = TRUE;
-#endif /* DHD_PCIE_RESUME_DELAY_WAR && LINUX_VERSION_CODE < 6.18 */
+#endif /* DHD_PCIE_RESUME_DELAY_WAR  */
 
 	pci_restore_state(dev);
 

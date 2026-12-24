@@ -1471,6 +1471,7 @@ static int sysmmu_parse_dt(struct device *sysmmu, struct sysmmu_drvdata *data)
 	unsigned int mask;
 	int ret, qos = DEFAULT_QOS_VALUE, i;
 	struct stream_props *props;
+	u32 num_bits;
 
 	/* Parsing QoS */
 	ret = of_property_read_u32_index(sysmmu->of_node, "qos", 0, &qos);
@@ -1521,6 +1522,11 @@ static int sysmmu_parse_dt(struct device *sysmmu, struct sysmmu_drvdata *data)
 		if (ret)
 			dev_err(sysmmu, "Failed to parse PMMU %d streams\n", i);
 	}
+
+	if (!of_property_read_u32(sysmmu->of_node, "pasid-num-bits", &num_bits)
+	    && num_bits < 32)
+		data->iommu.max_pasids = BIT(num_bits);
+
 	return ret;
 }
 
@@ -1647,7 +1653,6 @@ static int samsung_sysmmu_device_probe(struct platform_device *pdev)
 	}
 	mutex_unlock(&initialization_mutex);
 
-	data->iommu.max_pasids = min_t(u32, data->max_vm, MAX_VIDS);
 	err = iommu_device_register(&data->iommu, &samsung_sysmmu_ops, dev);
 	if (err) {
 		dev_err(dev, "failed to register iommu\n");

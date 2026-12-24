@@ -18004,11 +18004,6 @@ static int wl_construct_reginfo(struct bcm_cfg80211 *cfg, s32 bw_cap_2g, s32 bw_
 		list_capacity = (LOCAL_BUF_LEN - OFFSETOF(wl_uint32_list_t, element)) /
 			sizeof(uint32);
 	} else {
-		if (dtoh16(((wl_chanspec_list_v1_t *)list)->version) != CHAN_INFO_LIST_ALL_V1) {
-			WL_ERR(("Unsupported chan_info_list version\n"));
-			err = BCME_VERSION;
-			goto exit;
-		}
 		list_count = dtoh16(((wl_chanspec_list_v1_t *)list)->count);
 		list_capacity = (LOCAL_BUF_LEN - OFFSETOF(wl_chanspec_list_v1_t, chspecs)) /
 			sizeof(wl_chanspec_attr_v1_t);
@@ -24582,7 +24577,7 @@ wl_notify_start_auth(struct bcm_cfg80211 *cfg,
 
 	WL_DBG(("Enter \n"));
 
-	if (!data || datalen < sizeof(*evt_data)) {
+	if (!data || datalen < offsetofend(wl_ext_auth_evt_t, bssid)) {
 		WL_ERR(("Invalid data for auth start event\n"));
 		return BCME_ERROR;
 	}

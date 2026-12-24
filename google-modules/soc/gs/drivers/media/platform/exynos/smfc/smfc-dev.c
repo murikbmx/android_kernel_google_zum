@@ -40,7 +40,6 @@ static wait_queue_head_t smfc_suspend_wq;
 
 static void g2d_pm_qos_update_request(struct smfc_dev *smfc);
 static void g2d_pm_qos_reset_request(struct smfc_dev *smfc);
-static void smfc_vb2_buf_cleanup(struct vb2_buffer *vb);
 
 enum {
 	SMFC_HWFC_STANDBY = 0,
@@ -134,11 +133,11 @@ static irqreturn_t exynos_smfc_irq_handler(int irq, void *priv)
 			v4l2_m2m_buf_done(vb, state);
 		}
 
+		/* Source DQBUF allows userspace to change HWFC mode. */
+		__exynos_smfc_wakeup_done_waiters(ctx);
 		vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 		if (vb)
 			v4l2_m2m_buf_done(vb, state);
-
-		__exynos_smfc_wakeup_done_waiters(ctx);
 
 		if (!suspending) {
 			v4l2_m2m_job_finish(smfc->m2mdev, ctx->fh.m2m_ctx);
@@ -197,10 +196,10 @@ static void smfc_timedout_handler(struct timer_list *arg)
 
 	ctx = v4l2_m2m_get_curr_priv(smfc->m2mdev);
 	if (ctx) {
+		/* Source DQBUF allows userspace to change HWFC mode. */
+		__exynos_smfc_wakeup_done_waiters(ctx);
 		v4l2_m2m_buf_done(v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx), VB2_BUF_STATE_ERROR);
 		v4l2_m2m_buf_done(v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx), VB2_BUF_STATE_ERROR);
-
-		__exynos_smfc_wakeup_done_waiters(ctx);
 
 		if (!suspending) {
 			v4l2_m2m_job_finish(smfc->m2mdev, ctx->fh.m2m_ctx);
@@ -274,7 +273,7 @@ static int smfc_vb2_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers,
 	return 0;
 }
 
-static int smfc_vb2_buf_init(struct vb2_buffer *vb)
+static int smfc_prepare_hwfc(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	struct v4l2_m2m_buffer *mbuf = container_of(vbuf, typeof(*mbuf), vb);
@@ -282,10 +281,6 @@ static int smfc_vb2_buf_init(struct vb2_buffer *vb)
 	struct smfc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct smfc_dev *smfc = ctx->smfc;
 	unsigned int plane;
-	int ret;
-
-	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) || !ctx->enable_hwfc)
-		return 0;
 
 	if (vb->vb2_queue->memory != VB2_MEMORY_DMABUF) {
 		dev_err(smfc->dev, "Unsupported buffer type(%d) for HWFC\n",
@@ -301,28 +296,24 @@ static int smfc_vb2_buf_init(struct vb2_buffer *vb)
 		struct dma_buf_attachment *dba;
 		struct sg_table *sgt;
 
+		if (sbuf->info[plane].sgt)
+			continue;
+
 		/* VB2 holds the DMA-BUF reference through buf_cleanup(). */
 		dba = dma_buf_attach(dbuf, smfc->dev);
-		if (IS_ERR(dba)) {
-			ret = PTR_ERR(dba);
-			goto err_cleanup;
-		}
+		if (IS_ERR(dba))
+			return PTR_ERR(dba);
 		dba->dma_map_attrs = DMA_ATTR_PRIVILEGED;
 		sgt = dma_buf_map_attachment_unlocked(dba, vb->vb2_queue->dma_dir);
 		if (IS_ERR(sgt)) {
-			ret = PTR_ERR(sgt);
 			dma_buf_detach(dbuf, dba);
-			goto err_cleanup;
+			return PTR_ERR(sgt);
 		}
 
 		sbuf->info[plane].dba = dba;
 		sbuf->info[plane].sgt = sgt;
 	}
 	return 0;
-
-err_cleanup:
-	smfc_vb2_buf_cleanup(vb);
-	return ret;
 }
 
 static int smfc_vb2_buf_prepare(struct vb2_buffer *vb)
@@ -333,6 +324,14 @@ static int smfc_vb2_buf_prepare(struct vb2_buffer *vb)
 
 	/* output buffers should have valid bytes_used */
 	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
+		/* Reusing a DMA-BUF after enabling HWFC skips buf_init. */
+		if (ctx->enable_hwfc) {
+			int ret = smfc_prepare_hwfc(vb);
+
+			if (ret)
+				return ret;
+		}
+
 		if (!!(ctx->flags & SMFC_CTX_COMPRESS)) {
 			unsigned long payload = ctx->width * ctx->height;
 
@@ -466,7 +465,6 @@ static void smfc_vb2_stop_streaming(struct vb2_queue *vq)
 
 static struct vb2_ops smfc_vb2_ops = {
 	.queue_setup	= smfc_vb2_queue_setup,
-	.buf_init	= smfc_vb2_buf_init,
 	.buf_prepare	= smfc_vb2_buf_prepare,
 	.buf_finish	= smfc_vb2_buf_finish,
 	.buf_cleanup	= smfc_vb2_buf_cleanup,
